@@ -1,32 +1,159 @@
 name: build
 on: [push, pull_request]
+env:
+  # The bin2c script runs in a separate CMake process during the build.
+  CMAKE_POLICY_VERSION_MINIMUM: '3.5'
+
 jobs:
   build-macos:
-    runs-on: macOS-latest
+    runs-on: macos-15
     steps:
-    - uses: actions/checkout@v3
+    - uses: actions/checkout@v6
       with:
         submodules: recursive
+    - &prepare-build
+      name: prepare build
+      shell: bash
+      run: |
+        # Work around compatibility issues in the bundled kt84, ImFileBrowser, and fmt headers.
+        header=deps/kt84/eigen_util.hh
+        sed 's/std::abs<double>(d.sum())/std::abs(d.sum())/' "$header" > "$header.tmp"
+        mv "$header.tmp" "$header"
+        header=deps/imfilebrowser.h
+        sed 's/for(auto &sec : pwd_)/for(const auto \&sec : pwd_)/' "$header" > "$header.tmp"
+        mv "$header.tmp" "$header"
+        printf '%s\n' 'add_compile_definitions(FMT_CONSTEVAL=)' > "$RUNNER_TEMP/ci-compat.cmake"
     - name: install dependencies
       run: HOMEBREW_NO_AUTO_UPDATE=1 brew install boost
     - name: build
       run: |
-        mkdir build
-        cd build
-        cmake ..
-        make -j1
+        cmake -S . -B build -G Ninja -DCMAKE_PROJECT_TOP_LEVEL_INCLUDES="$RUNNER_TEMP/ci-compat.cmake" \
+          -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON -DCMAKE_INSTALL_RPATH=@loader_path/../lib
+        cmake --build build --parallel 3
+    - name: archive
+      run: |
+        mkdir -p cit-artifact-macos/{bin,lib}
+        cp bin/{cit_demo,bc_extractor,om_viewer} cit-artifact-macos/bin/
+        cp -P lib/libGLEW*.dylib cit-artifact-macos/lib/
+        tar -cjf cit-artifact-macos.tar.bz2 cit-artifact-macos
+      working-directory: build
+    - uses: actions/upload-artifact@v4
+      with:
+        name: cit-artifact-macos
+        path: build/cit-artifact-macos.tar.bz2
+        if-no-files-found: error
 
-  build-ubuntu:
+  build-linux:
     runs-on: ubuntu-latest
     steps:
-    - uses: actions/checkout@v3
+    - uses: actions/checkout@v6
       with:
         submodules: recursive
+    - *prepare-build
     - name: install dependencies
-      run: sudo apt-get install libboost-all-dev libglu1-mesa-dev mesa-common-dev libxrandr-dev libxinerama-dev libxcursor-dev libxi-dev
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y libboost-all-dev libglu1-mesa-dev mesa-common-dev libxrandr-dev libxinerama-dev libxcursor-dev libxi-dev
     - name: build
       run: |
-        mkdir build
-        cd build
-        cmake ..
-        make -j1
+        cmake -S . -B build -G Ninja -DCMAKE_PROJECT_TOP_LEVEL_INCLUDES="$RUNNER_TEMP/ci-compat.cmake" \
+          -DCMAKE_BUILD_RPATH_USE_ORIGIN=ON
+        cmake --build build --parallel 3
+    - name: archive
+      run: |
+        mkdir -p cit-artifact-linux/{bin,lib}
+        cp bin/{cit_demo,bc_extractor,om_viewer} cit-artifact-linux/bin/
+        cp -P lib/libGLEW.so* cit-artifact-linux/lib/
+        tar -cjf cit-artifact-linux.tar.bz2 cit-artifact-linux
+      working-directory: build
+    - uses: actions/upload-artifact@v4
+      with:
+        name: cit-artifact-linux
+        path: build/cit-artifact-linux.tar.bz2
+        if-no-files-found: error
+
+  build-windows:
+    runs-on: windows-latest
+    steps:
+    - uses: actions/checkout@v6
+      with:
+        submodules: recursive
+    - *prepare-build
+    - name: install dependencies
+      shell: pwsh
+      run: |
+        $boostArchive = "$env:RUNNER_TEMP/boost.zip"
+        Invoke-WebRequest https://archives.boost.io/release/1.87.0/source/boost_1_87_0.zip -OutFile $boostArchive
+        Expand-Archive $boostArchive -DestinationPath $env:RUNNER_TEMP
+    - name: build
+      shell: pwsh
+      run: |
+        # std::filesystem::path uses wide native strings on Windows.
+        $main = Get-Content src/main.cpp -Raw
+        $main = $main.Replace('(std::string)p)', 'p.string())')
+        $main = $main.Replace('(std::string)fs::current_path()', 'fs::current_path().string()')
+        Set-Content src/main.cpp -Value $main -NoNewline
+        cmake -S . -B build -A x64 `
+          "-DBOOST_ROOT=$env:RUNNER_TEMP/boost_1_87_0" `
+          "-DCMAKE_PROJECT_TOP_LEVEL_INCLUDES=$env:RUNNER_TEMP/ci-compat.cmake"
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        # Serialize MSBuild projects that share the generated bin2c resources.
+        cmake --build build --config Release --parallel 1
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    - name: archive
+      shell: pwsh
+      run: |
+        $package = 'build/cit-artifact-windows'
+        New-Item -ItemType Directory -Path "$package/bin" | Out-Null
+        Push-Location build/bin/Release
+        Copy-Item cit_demo.exe, bc_extractor.exe, om_viewer.exe, glew32.dll -Destination ../../cit-artifact-windows/bin
+        Pop-Location
+        Compress-Archive -Path $package -DestinationPath "$package.zip"
+    - uses: actions/upload-artifact@v4
+      with:
+        name: cit-artifact-windows
+        path: build/cit-artifact-windows.zip
+        if-no-files-found: error
+
+  release:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: [build-macos, build-linux, build-windows]
+    runs-on: ubuntu-latest
+    concurrency:
+      group: release-latest
+      cancel-in-progress: false
+    permissions:
+      contents: write
+    steps:
+    - uses: actions/download-artifact@v4
+      with:
+        pattern: cit-artifact-*
+        path: artifacts
+        merge-multiple: true
+    - name: update latest tag
+      id: latest
+      env:
+        GH_TOKEN: ${{ github.token }}
+        GH_REPO: ${{ github.repository }}
+        COMMIT_SHA: ${{ github.sha }}
+      run: |
+        main_sha=$(gh api "repos/$GH_REPO/git/ref/heads/main" --jq .object.sha)
+        if [ "$COMMIT_SHA" != "$main_sha" ]; then
+          echo "Skipping an outdated main build."
+          exit 0
+        fi
+        if gh api "repos/$GH_REPO/git/ref/tags/latest" >/dev/null 2>&1; then
+          gh api --method PATCH "repos/$GH_REPO/git/refs/tags/latest" -f sha="$COMMIT_SHA" -F force=true >/dev/null
+        else
+          gh api --method POST "repos/$GH_REPO/git/refs" -f ref=refs/tags/latest -f sha="$COMMIT_SHA" >/dev/null
+        fi
+        echo "publish=true" >> "$GITHUB_OUTPUT"
+    - name: upload release assets
+      if: steps.latest.outputs.publish == 'true'
+      uses: svenstaro/upload-release-action@v2
+      with:
+        file: artifacts/cit-artifact-*
+        file_glob: true
+        tag: latest
+        release_name: Latest build
+        overwrite: true
